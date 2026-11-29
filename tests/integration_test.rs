@@ -1538,6 +1538,152 @@ fn test_serialize_sort_name_with_dash() {
 }
 
 #[test]
+fn test_serialize_bigrat_structure() {
+    let mut egraph = EGraph::default();
+    egraph
+        .parse_and_run_program(
+            None,
+            r#"
+            (sort Rationals (Vec BigRat))
+            (datatype Sample (Rational BigRat) (Integer BigInt) (Vector Rationals))
+            (let $rat (bigrat (from-string "680564733841876926926749214863536422912") (bigint -22)))
+            (Rational $rat)
+            (Vector (vec-of $rat))
+            (Integer (bigint 11))
+            (function first () BigRat :no-merge)
+            (function second () BigRat :no-merge)
+            (set (first) $rat)
+            (set (second) $rat)
+            "#,
+        )
+        .unwrap();
+
+    let mut graph = egraph.serialize(SerializeConfig::default()).egraph;
+    let child = |op| {
+        &graph
+            .nodes
+            .values()
+            .find(|node| node.op == op)
+            .unwrap()
+            .children[0]
+    };
+    let rat_id = child("Rational");
+    let rat = &graph.nodes[rat_id];
+    assert_eq!(rat.op, "bigrat");
+    assert_eq!(rat.children.len(), 2);
+    assert_eq!(
+        graph.nodes[child("Vector")].children,
+        std::slice::from_ref(rat_id)
+    );
+    assert_eq!(&rat.children[1], child("Integer"));
+
+    for (id, expected) in rat
+        .children
+        .iter()
+        .zip(["-340282366920938463463374607431768211456", "11"])
+    {
+        let node = &graph.nodes[id];
+        assert_eq!(node.op, expected);
+        assert!(node.children.is_empty());
+        assert_eq!(
+            graph.class_data[&node.eclass].typ.as_deref(),
+            Some("BigInt")
+        );
+        let SerializedNode::Primitive(value) = egraph.from_node_id(id) else {
+            panic!("expected a primitive child");
+        };
+        assert_eq!(value, egraph.class_id_to_value(&node.eclass));
+        assert_eq!(
+            egraph.value_to_base::<sort::Z>(value).0.to_string(),
+            expected
+        );
+    }
+
+    graph.split_classes(|id, _| egraph.from_node_id(id).is_primitive());
+    assert!(graph.nodes.keys().any(|id| {
+        matches!(egraph.from_node_id(id), SerializedNode::Split(node) if node.is_primitive())
+    }));
+    graph.inline_leaves();
+    assert!(graph.to_dot().contains("bigrat"));
+}
+
+#[test]
+fn test_serialize_custom_base_sort_structure() {
+    use egglog::prelude::{BaseSort, add_base_sort};
+    use egglog::sort::{BaseValues, Boxed};
+
+    #[derive(Debug)]
+    struct IntervalSort;
+
+    impl BaseSort for IntervalSort {
+        type Base = Boxed<[i64; 2]>;
+
+        fn name(&self) -> &str {
+            "Interval"
+        }
+
+        fn register_primitives(&self, egraph: &mut EGraph) {
+            add_primitive!(
+                egraph,
+                "interval" = |start: i64, end: i64| -> Boxed<[i64; 2]> { Boxed::new([start, end]) }
+            );
+        }
+
+        fn reconstruct_termdag(
+            &self,
+            values: &BaseValues,
+            value: Value,
+            dag: &mut TermDag,
+        ) -> TermId {
+            let [start, end] = values.unwrap::<Self::Base>(value).0;
+            let start = dag.lit(ast::Literal::Int(start));
+            let end = dag.lit(ast::Literal::Int(end));
+            dag.app("interval".to_owned(), vec![start, end])
+        }
+
+        fn serialize_structure(
+            &self,
+            egraph: &EGraph,
+            value: Value,
+        ) -> Option<(String, Vec<(ArcSort, Value)>)> {
+            let integer_sort = egraph.get_sort_by_name("i64").unwrap();
+            let children = egraph
+                .value_to_base::<Self::Base>(value)
+                .0
+                .into_iter()
+                .map(|part| (integer_sort.clone(), egraph.base_to_value(part)))
+                .collect();
+            Some(("interval".to_owned(), children))
+        }
+    }
+
+    let mut egraph = EGraph::default();
+    add_base_sort(&mut egraph, IntervalSort, span!()).unwrap();
+    egraph
+        .parse_and_run_program(
+            None,
+            "(datatype Sample (Range Interval) (Integer i64)) (Range (interval -2 7)) (Integer 7)",
+        )
+        .unwrap();
+
+    let graph = egraph.serialize(SerializeConfig::default()).egraph;
+    let interval = graph
+        .nodes
+        .values()
+        .find(|node| node.op == "interval")
+        .unwrap();
+    let integer = graph
+        .nodes
+        .values()
+        .find(|node| node.op == "Integer")
+        .unwrap();
+    assert_eq!(interval.children.len(), 2);
+    assert_eq!(graph.nodes[&interval.children[0]].op, "-2");
+    assert_eq!(graph.nodes[&interval.children[1]].op, "7");
+    assert_eq!(interval.children[1], integer.children[0]);
+}
+
+#[test]
 fn test_serialize_617() {
     let program = "
         (sort Node)

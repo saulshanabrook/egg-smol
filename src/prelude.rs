@@ -846,6 +846,21 @@ pub trait BaseSort: Any + Send + Sync + Debug {
     fn register_primitives(&self, _eg: &mut EGraph) {}
     fn reconstruct_termdag(&self, _: &BaseValues, _: Value, _: &mut TermDag) -> TermId;
 
+    /// Return a node label and ordered child values for graph serialization.
+    ///
+    /// Each child's sort must be registered in this e-graph and match its value.
+    /// Use [`EGraph::base_to_value`] to intern base components as needed. They
+    /// remain in the e-graph's intern tables after serialization.
+    /// The decomposition must be acyclic. Returning `None` uses the default
+    /// label from the value's debug representation.
+    fn serialize_structure(
+        &self,
+        _egraph: &EGraph,
+        _value: Value,
+    ) -> Option<(String, Vec<(ArcSort, Value)>)> {
+        None
+    }
+
     fn to_arcsort(self) -> ArcSort
     where
         Self: Sized,
@@ -880,6 +895,14 @@ impl<T: BaseSort> Sort for BaseSortImpl<T> {
 
     fn register_primitives(self: Arc<Self>, eg: &mut EGraph) {
         self.0.register_primitives(eg)
+    }
+
+    fn serialize_base_structure(
+        &self,
+        egraph: &EGraph,
+        value: Value,
+    ) -> Option<(String, Vec<(ArcSort, Value)>)> {
+        self.0.serialize_structure(egraph, value)
     }
 
     /// Reconstruct a leaf base value in a TermDag

@@ -106,6 +106,20 @@ impl BaseSort for BigRatSort {
         add_primitive!(eg, ">=" = |a: Q, b: Q| -?> () { if a >= b {Some(())} else {None} });
     }
 
+    fn serialize_structure(
+        &self,
+        egraph: &EGraph,
+        value: Value,
+    ) -> Option<(String, Vec<(ArcSort, Value)>)> {
+        let integer_sort = egraph.get_sort_by_name("BigInt")?;
+        let (numer, denom) = egraph.value_to_base::<Q>(value).into_inner().into_raw();
+        let children = [numer, denom]
+            .into_iter()
+            .map(|part| (integer_sort.clone(), egraph.base_to_value(Z::new(part))))
+            .collect();
+        Some(("bigrat".to_owned(), children))
+    }
+
     fn reconstruct_termdag(
         &self,
         base_values: &BaseValues,

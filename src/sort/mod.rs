@@ -100,6 +100,18 @@ pub trait Sort: Any + Send + Sync + Debug {
         self.name().to_owned()
     }
 
+    /// Return a node label and ordered child values for a structured base value.
+    ///
+    /// See [`prelude::BaseSort::serialize_structure`] for the child value contract.
+    /// Returning `None` uses the value's debug representation as its label.
+    fn serialize_base_structure(
+        &self,
+        _egraph: &EGraph,
+        _value: Value,
+    ) -> Option<(String, Vec<(ArcSort, Value)>)> {
+        None
+    }
+
     /// Return the inner values and sorts.
     /// Only container sort need to implement this method,
     fn inner_values(

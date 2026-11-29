@@ -343,18 +343,14 @@ impl EGraph {
             let node_id = self.to_node_id(Some(sort), SerializedNode::Primitive(value));
             // Add node for value
             {
-                let container_values = self.backend.container_values();
-                // Children will be empty unless this is a container sort
-                let children: Vec<egraph_serialize::NodeId> = sort
-                    .inner_values(container_values, value)
-                    .into_iter()
-                    .map(|(s, v)| {
-                        self.serialize_value(serializer, &s, v, &self.value_to_class_id(&s, v))
-                    })
-                    .collect();
-                // If this is a container sort, use the name, otherwise use the value
-                let op = if sort.is_container_sort() {
-                    sort.serialized_name(container_values, value)
+                let (op, child_values) = if sort.is_container_sort() {
+                    let container_values = self.backend.container_values();
+                    (
+                        sort.serialized_name(container_values, value),
+                        sort.inner_values(container_values, value),
+                    )
+                } else if let Some(structure) = sort.serialize_base_structure(self, value) {
+                    structure
                 } else {
                     let primitive_id = self
                         .backend
@@ -365,8 +361,17 @@ impl EGraph {
                         ty: primitive_id,
                         val: value,
                     };
-                    format!("{formatted_val:?}")
+                    (
+                        format!("{formatted_val:?}"),
+                        sort.inner_values(self.backend.container_values(), value),
+                    )
                 };
+                let children = child_values
+                    .into_iter()
+                    .map(|(s, v)| {
+                        self.serialize_value(serializer, &s, v, &self.value_to_class_id(&s, v))
+                    })
+                    .collect();
                 serializer.result.nodes.insert(
                     node_id.clone(),
                     egraph_serialize::Node {
