@@ -1,5 +1,4 @@
 use crate::{util::HashMap, *};
-use core_relations::BaseValuePrinter;
 use ordered_float::NotNan;
 use std::collections::VecDeque;
 
@@ -48,11 +47,11 @@ impl SerializeOutput {
     }
 }
 
-#[allow(dead_code)]
 struct Serializer {
     node_ids: NodeIDs,
     result: egraph_serialize::EGraph,
     let_bindings: HashMap<egraph_serialize::ClassId, Vec<String>>,
+    termdag: TermDag,
 }
 
 /// Default is used for exporting JSON and will output all nodes.
@@ -80,6 +79,9 @@ pub enum SerializedNode {
     },
     /// A primitive value.
     Primitive(Value),
+    /// A sub-node created when expanding a primitive's term representation
+    /// (e.g., the arguments of `(bigrat (from-string "10") (from-string "11"))`).
+    PrimitiveTerm(TermId),
     /// A dummy node used to represent omitted nodes.
     Dummy(Value),
     /// A node that was split into multiple e-classes.
@@ -90,7 +92,7 @@ impl SerializedNode {
     /// Returns true if the node is a primitive value.
     pub fn is_primitive(&self) -> bool {
         match self {
-            SerializedNode::Primitive(_) => true,
+            SerializedNode::Primitive(_) | SerializedNode::PrimitiveTerm(_) => true,
             SerializedNode::Split(node) => node.is_primitive(),
             _ => false,
         }
@@ -199,6 +201,7 @@ impl EGraph {
             node_ids,
             result: egraph_serialize::EGraph::default(),
             let_bindings,
+            termdag: TermDag::default(),
         };
 
         for (func, input, output, subsumed, class_id, node_id) in all_calls {
@@ -270,6 +273,10 @@ impl EGraph {
             SerializedNode::Primitive(value) => {
                 format!("primitive-{}", self.value_to_class_id(sort.unwrap(), value)).into()
             }
+            SerializedNode::PrimitiveTerm(term_id) => {
+                assert!(sort.is_none());
+                format!("term-{term_id}").into()
+            }
             SerializedNode::Dummy(value) => {
                 format!("dummy-{}", self.value_to_class_id(sort.unwrap(), value)).into()
             }
@@ -293,6 +300,7 @@ impl EGraph {
                 let class_id: egraph_serialize::ClassId = rest.into();
                 SerializedNode::Primitive(self.class_id_to_value(&class_id))
             }
+            "term" => SerializedNode::PrimitiveTerm(rest.parse().unwrap()),
             "dummy" => {
                 let class_id: egraph_serialize::ClassId = rest.into();
                 SerializedNode::Dummy(self.class_id_to_value(&class_id))
@@ -339,12 +347,10 @@ impl EGraph {
                 });
             node_ids.rotate_left(1);
             node_ids.front().unwrap().clone()
-        } else {
+        } else if sort.is_container_sort() {
             let node_id = self.to_node_id(Some(sort), SerializedNode::Primitive(value));
-            // Add node for value
-            {
+            if !serializer.result.nodes.contains_key(&node_id) {
                 let container_values = self.backend.container_values();
-                // Children will be empty unless this is a container sort
                 let children: Vec<egraph_serialize::NodeId> = sort
                     .inner_values(container_values, value)
                     .into_iter()
@@ -352,21 +358,7 @@ impl EGraph {
                         self.serialize_value(serializer, &s, v, &self.value_to_class_id(&s, v))
                     })
                     .collect();
-                // If this is a container sort, use the name, otherwise use the value
-                let op = if sort.is_container_sort() {
-                    sort.serialized_name(container_values, value)
-                } else {
-                    let primitive_id = self
-                        .backend
-                        .base_values()
-                        .get_ty_by_id(sort.value_type().unwrap());
-                    let formatted_val = BaseValuePrinter {
-                        base: self.backend.base_values(),
-                        ty: primitive_id,
-                        val: value,
-                    };
-                    format!("{formatted_val:?}")
-                };
+                let op = sort.serialized_name(container_values, value);
                 serializer.result.nodes.insert(
                     node_id.clone(),
                     egraph_serialize::Node {
@@ -377,7 +369,18 @@ impl EGraph {
                         subsumed: false,
                     },
                 );
-            };
+            }
+            node_id
+        } else {
+            let node_id = self.to_node_id(Some(sort), SerializedNode::Primitive(value));
+            if !serializer.result.nodes.contains_key(&node_id) {
+                let term_id = sort.reconstruct_termdag_base(
+                    self.backend.base_values(),
+                    value,
+                    &mut serializer.termdag,
+                );
+                self.insert_termdag_node(serializer, term_id, node_id.clone(), class_id.clone());
+            }
             node_id
         };
         #[allow(clippy::disallowed_types)]
@@ -395,6 +398,67 @@ impl EGraph {
             },
         );
         node_id
+    }
+
+    /// Serialize a subterm from `serializer.termdag` into `serializer.result`,
+    /// reusing the node if the same `TermId` was already serialized as a subterm.
+    fn serialize_termdag_term(
+        &self,
+        serializer: &mut Serializer,
+        term_id: TermId,
+    ) -> egraph_serialize::NodeId {
+        let node_id = self.to_node_id(None, SerializedNode::PrimitiveTerm(term_id));
+        if serializer.result.nodes.contains_key(&node_id) {
+            return node_id;
+        }
+        // Append `-class` so this ClassId can never collide with `<sort>-<u32>` from `value_to_class_id`.
+        let class_id: egraph_serialize::ClassId = format!("term-{term_id}-class").into();
+        let typ = match serializer.termdag.get(term_id) {
+            Term::Lit(lit) => Some(crate::sort::literal_sort(lit).name().to_string()),
+            Term::Var(_) | Term::App(_, _) => None,
+        };
+        serializer.result.class_data.insert(
+            class_id.clone(),
+            egraph_serialize::ClassData {
+                typ,
+                extra: Default::default(),
+            },
+        );
+        self.insert_termdag_node(serializer, term_id, node_id.clone(), class_id);
+        node_id
+    }
+
+    /// Insert a single `Term` from `serializer.termdag` as a serialized node with the
+    /// given `node_id` and `class_id`, recursively serializing any child terms as
+    /// `SerializedNode::PrimitiveTerm` nodes.
+    fn insert_termdag_node(
+        &self,
+        serializer: &mut Serializer,
+        term_id: TermId,
+        node_id: egraph_serialize::NodeId,
+        class_id: egraph_serialize::ClassId,
+    ) {
+        let (op, children) = match serializer.termdag.get(term_id).clone() {
+            Term::Lit(lit) => (lit.to_string(), vec![]),
+            Term::Var(var) => (var, vec![]),
+            Term::App(head, args) => {
+                let children = args
+                    .into_iter()
+                    .map(|arg| self.serialize_termdag_term(serializer, arg))
+                    .collect();
+                (head, children)
+            }
+        };
+        serializer.result.nodes.insert(
+            node_id,
+            egraph_serialize::Node {
+                op,
+                eclass: class_id,
+                cost: NotNan::new(1.0).unwrap(),
+                children,
+                subsumed: false,
+            },
+        );
     }
 }
 
