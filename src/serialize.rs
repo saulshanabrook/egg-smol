@@ -344,16 +344,27 @@ impl EGraph {
             // Add node for value
             {
                 let container_values = self.backend.container_values();
-                // Children will be empty unless this is a container sort
-                let children: Vec<egraph_serialize::NodeId> = sort
-                    .inner_values(container_values, value)
+                let is_bigrat = sort.name() == "BigRat";
+                let inner_values = if is_bigrat {
+                    let rational = self.value_to_base::<Q>(value);
+                    let bigint = self.get_sort_by_name("BigInt").unwrap();
+                    // Intern the components so they share IDs with other BigInt values.
+                    [rational.numer(), rational.denom()]
+                        .into_iter()
+                        .map(|part| (bigint.clone(), self.base_to_value(Z::new(part.clone()))))
+                        .collect()
+                } else {
+                    sort.inner_values(container_values, value)
+                };
+                let children = inner_values
                     .into_iter()
                     .map(|(s, v)| {
                         self.serialize_value(serializer, &s, v, &self.value_to_class_id(&s, v))
                     })
                     .collect();
-                // If this is a container sort, use the name, otherwise use the value
-                let op = if sort.is_container_sort() {
+                let op = if is_bigrat {
+                    "bigrat".to_owned()
+                } else if sort.is_container_sort() {
                     sort.serialized_name(container_values, value)
                 } else {
                     let primitive_id = self

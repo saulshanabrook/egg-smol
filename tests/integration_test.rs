@@ -6,6 +6,7 @@ use egglog::{
         AdditiveCostModel, DEFAULT_COST_MODEL, DagCostModel, DefaultCost, ExtractedTerm,
         MonoidCost, TreeCostModel, TreeCostModelFromDag, TreeExtractor,
     },
+    sort::Z,
     *,
 };
 use num::BigInt;
@@ -1535,6 +1536,53 @@ fn test_serialize_sort_name_with_dash() {
     let class_id = egraph.value_to_class_id(&sort, value);
     assert!(serialize_output.egraph.class_data.get(&class_id).is_some());
     assert_eq!(value, egraph.class_id_to_value(&class_id));
+}
+
+#[test]
+fn test_serialize_bigrat() {
+    let mut egraph = EGraph::default();
+    egraph
+        .parse_and_run_program(
+            None,
+            r#"
+            (datatype Expr (Rat BigRat BigInt))
+            (let numerator (from-string "-9223372036854775809"))
+            (Rat (bigrat (* (bigint -2) numerator) (bigint -10)) numerator)
+            "#,
+        )
+        .unwrap();
+
+    let graph = egraph.serialize(SerializeConfig::default()).egraph;
+    let constructor = graph.nodes.values().find(|node| node.op == "Rat").unwrap();
+    let rational_id = &constructor.children[0];
+    let rational = &graph.nodes[rational_id];
+    assert_eq!(rational.op, "bigrat");
+    assert_eq!(
+        graph.class_data[&rational.eclass].typ.as_deref(),
+        Some("BigRat")
+    );
+    assert!(egraph.from_node_id(rational_id).is_primitive());
+
+    let [numerator, denominator] = rational.children.as_slice() else {
+        panic!("expected a numerator and denominator");
+    };
+    assert_eq!(*numerator, constructor.children[1]);
+    for (id, expected) in [(numerator, "-9223372036854775809"), (denominator, "5")] {
+        let node = &graph.nodes[id];
+        assert_eq!(node.op, expected);
+        assert!(node.children.is_empty());
+        assert_eq!(
+            graph.class_data[&node.eclass].typ.as_deref(),
+            Some("BigInt")
+        );
+        let SerializedNode::Primitive(value) = egraph.from_node_id(id) else {
+            panic!("expected a BigInt primitive");
+        };
+        assert_eq!(egraph.value_to_base::<Z>(value).to_string(), expected);
+    }
+
+    let again = egraph.serialize(SerializeConfig::default()).egraph;
+    assert_eq!(again.nodes[rational_id].children, rational.children);
 }
 
 #[test]
