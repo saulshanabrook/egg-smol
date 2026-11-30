@@ -149,6 +149,17 @@ pub trait Sort: Any + Send + Sync + Debug {
         let _termdag = termdag;
         todo!("reconstruct_termdag_leaf: {}", self.name());
     }
+
+    /// Reconstruct a base value for serialization, if supported by this sort.
+    /// Sorts that return `None` are serialized using the value's debug representation.
+    fn try_reconstruct_termdag_base(
+        &self,
+        _base_values: &BaseValues,
+        _value: Value,
+        _termdag: &mut TermDag,
+    ) -> Option<TermId> {
+        None
+    }
 }
 
 // Note: this trait is currently intended to be implemented on the

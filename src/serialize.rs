@@ -1,6 +1,7 @@
 use crate::{util::HashMap, *};
 use core_relations::BaseValuePrinter;
 use ordered_float::NotNan;
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 
 pub struct SerializeConfig {
@@ -53,6 +54,76 @@ struct Serializer {
     node_ids: NodeIDs,
     result: egraph_serialize::EGraph,
     let_bindings: HashMap<egraph_serialize::ClassId, Vec<String>>,
+    terms: TermDag,
+    term_nodes: HashMap<TermId, egraph_serialize::NodeId>,
+}
+
+impl Serializer {
+    fn term_node_parts(&mut self, term: TermId) -> (String, Vec<egraph_serialize::NodeId>) {
+        match self.terms.get(term) {
+            Term::Lit(lit) => (lit.to_string(), Vec::new()),
+            Term::Var(name) => (name.clone(), Vec::new()),
+            Term::App(head, args) => {
+                let head = head.clone();
+                let args = args.clone();
+                let children = args
+                    .into_iter()
+                    .map(|arg| self.serialize_subterm(arg))
+                    .collect();
+                (head, children)
+            }
+        }
+    }
+
+    fn serialize_subterm(&mut self, term: TermId) -> egraph_serialize::NodeId {
+        if let Some(node) = self.term_nodes.get(&term) {
+            return node.clone();
+        }
+
+        let (op, children) = self.term_node_parts(term);
+        let (kind, typ) = match self.terms.get(term) {
+            Term::Lit(lit) => (b'l', Some(sort::literal_sort(lit).name().to_owned())),
+            Term::Var(_) => (b'v', None),
+            Term::App(..) => (b'a', None),
+        };
+
+        // Encode the term shape independently of arena insertion order. Child IDs
+        // have a fixed length, and length-prefixing the op preserves its boundary.
+        let mut hash = Sha256::new();
+        hash.update([kind]);
+        let key_op = match self.terms.get(term) {
+            // TermDag's float equality treats both signed zeros as the same term.
+            Term::Lit(Literal::Float(value)) if value.0 == 0.0 => "0.0",
+            _ => &op,
+        };
+        hash.update((key_op.len() as u64).to_be_bytes());
+        hash.update(key_op.as_bytes());
+        for child in &children {
+            hash.update(child.as_ref().as_bytes());
+        }
+        let digest = hash.finalize();
+        let node_id: egraph_serialize::NodeId = format!("term-{digest:x}").into();
+        let class_id: egraph_serialize::ClassId = format!("term:{digest:x}").into();
+        self.result.add_node(
+            node_id.clone(),
+            egraph_serialize::Node {
+                op,
+                children,
+                eclass: class_id.clone(),
+                cost: NotNan::new(1.0).unwrap(),
+                subsumed: false,
+            },
+        );
+        self.result.class_data.insert(
+            class_id,
+            egraph_serialize::ClassData {
+                typ,
+                extra: Default::default(),
+            },
+        );
+        self.term_nodes.insert(term, node_id.clone());
+        node_id
+    }
 }
 
 /// Default is used for exporting JSON and will output all nodes.
@@ -80,6 +151,8 @@ pub enum SerializedNode {
     },
     /// A primitive value.
     Primitive(Value),
+    /// A reconstructed subterm without a corresponding runtime value.
+    Term(String),
     /// A dummy node used to represent omitted nodes.
     Dummy(Value),
     /// A node that was split into multiple e-classes.
@@ -87,10 +160,10 @@ pub enum SerializedNode {
 }
 
 impl SerializedNode {
-    /// Returns true if the node is a primitive value.
+    /// Returns true if the node is a primitive value or a subterm of one.
     pub fn is_primitive(&self) -> bool {
         match self {
-            SerializedNode::Primitive(_) => true,
+            SerializedNode::Primitive(_) | SerializedNode::Term(_) => true,
             SerializedNode::Split(node) => node.is_primitive(),
             _ => false,
         }
@@ -112,6 +185,7 @@ impl EGraph {
     /// - Functions: Function name + hash of input values
     /// - Args which are eq sorts: Choose one ID from the e-class, distribute roughly evenly.
     /// - Args and outputs values which are primitives: Sort name + hash of value
+    /// - Reconstructed primitive subterms: a structural digest
     ///
     /// For e-classes IDs:
     /// - tag and value of canonicalized value
@@ -199,6 +273,8 @@ impl EGraph {
             node_ids,
             result: egraph_serialize::EGraph::default(),
             let_bindings,
+            terms: TermDag::default(),
+            term_nodes: HashMap::default(),
         };
 
         for (func, input, output, subsumed, class_id, node_id) in all_calls {
@@ -249,14 +325,15 @@ impl EGraph {
         format!("{}-{}", sort.name(), value.rep()).into()
     }
 
-    /// Gets the value for a serialized class ID.
+    /// Gets the value for a serialized runtime class ID.
+    /// Reconstructed subterms have no runtime value and cannot be decoded here.
     pub fn class_id_to_value(&self, eclass_id: &egraph_serialize::ClassId) -> Value {
         let s = eclass_id.to_string();
         let (_tag, bits) = s.rsplit_once('-').unwrap();
         Value::new_const(bits.parse().unwrap())
     }
 
-    /// Gets the serialized node ID for the primitive, omitted, or function value.
+    /// Gets the node ID for a serialized node.
     pub fn to_node_id(
         &self,
         sort: Option<&ArcSort>,
@@ -270,6 +347,7 @@ impl EGraph {
             SerializedNode::Primitive(value) => {
                 format!("primitive-{}", self.value_to_class_id(sort.unwrap(), value)).into()
             }
+            SerializedNode::Term(digest) => format!("term-{digest}").into(),
             SerializedNode::Dummy(value) => {
                 format!("dummy-{}", self.value_to_class_id(sort.unwrap(), value)).into()
             }
@@ -293,13 +371,18 @@ impl EGraph {
                 let class_id: egraph_serialize::ClassId = rest.into();
                 SerializedNode::Primitive(self.class_id_to_value(&class_id))
             }
+            "term" => SerializedNode::Term(rest.to_owned()),
             "dummy" => {
                 let class_id: egraph_serialize::ClassId = rest.into();
                 SerializedNode::Dummy(self.class_id_to_value(&class_id))
             }
             "split" => {
-                let (_offset, rest) = rest.split_once('-').unwrap();
-                let node_id: egraph_serialize::NodeId = rest.into();
+                // split_classes adds an offset, while to_node_id omits it.
+                let inner = rest
+                    .split_once('-')
+                    .filter(|(offset, _)| offset.parse::<usize>().is_ok())
+                    .map_or(rest, |(_, inner)| inner);
+                let node_id: egraph_serialize::NodeId = inner.into();
                 SerializedNode::Split(Box::new(self.from_node_id(&node_id)))
             }
             _ => std::panic::panic_any(format!("Unknown node ID: {tag}-{rest}")),
@@ -341,31 +424,37 @@ impl EGraph {
             node_ids.front().unwrap().clone()
         } else {
             let node_id = self.to_node_id(Some(sort), SerializedNode::Primitive(value));
-            // Add node for value
-            {
+            let is_container = sort.is_container_sort();
+            // A base value's children and label are independent of its callers.
+            if is_container || !serializer.result.nodes.contains_key(&node_id) {
                 let container_values = self.backend.container_values();
-                // Children will be empty unless this is a container sort
-                let children: Vec<egraph_serialize::NodeId> = sort
-                    .inner_values(container_values, value)
-                    .into_iter()
-                    .map(|(s, v)| {
-                        self.serialize_value(serializer, &s, v, &self.value_to_class_id(&s, v))
-                    })
-                    .collect();
-                // If this is a container sort, use the name, otherwise use the value
-                let op = if sort.is_container_sort() {
-                    sort.serialized_name(container_values, value)
+                let base_values = self.backend.base_values();
+                let term = if is_container {
+                    None
                 } else {
-                    let primitive_id = self
-                        .backend
-                        .base_values()
-                        .get_ty_by_id(sort.value_type().unwrap());
-                    let formatted_val = BaseValuePrinter {
-                        base: self.backend.base_values(),
-                        ty: primitive_id,
-                        val: value,
+                    sort.try_reconstruct_termdag_base(base_values, value, &mut serializer.terms)
+                };
+                let (op, children) = if let Some(term) = term {
+                    serializer.term_node_parts(term)
+                } else {
+                    let children = sort
+                        .inner_values(container_values, value)
+                        .into_iter()
+                        .map(|(s, v)| {
+                            self.serialize_value(serializer, &s, v, &self.value_to_class_id(&s, v))
+                        })
+                        .collect();
+                    let op = if is_container {
+                        sort.serialized_name(container_values, value)
+                    } else {
+                        let formatted_val = BaseValuePrinter {
+                            base: base_values,
+                            ty: base_values.get_ty_by_id(sort.value_type().unwrap()),
+                            val: value,
+                        };
+                        format!("{formatted_val:?}")
                     };
-                    format!("{formatted_val:?}")
+                    (op, children)
                 };
                 serializer.result.nodes.insert(
                     node_id.clone(),

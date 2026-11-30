@@ -891,6 +891,15 @@ impl<T: BaseSort> Sort for BaseSortImpl<T> {
     ) -> TermId {
         self.0.reconstruct_termdag(base_values, value, termdag)
     }
+
+    fn try_reconstruct_termdag_base(
+        &self,
+        base_values: &BaseValues,
+        value: Value,
+        termdag: &mut TermDag,
+    ) -> Option<TermId> {
+        Some(self.reconstruct_termdag_base(base_values, value, termdag))
+    }
 }
 
 /// A "default" implementation of [`Sort`] for types which
