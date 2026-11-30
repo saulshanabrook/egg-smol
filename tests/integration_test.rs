@@ -1538,6 +1538,207 @@ fn test_serialize_sort_name_with_dash() {
 }
 
 #[test]
+fn test_serialize_primitive_terms() {
+    let mut egraph = EGraph::default();
+    egraph
+        .parse_and_run_program(
+            None,
+            r#"
+            (sort RatVec (Vec BigRat))
+            (datatype Terms (Hold BigInt BigRat RatVec))
+            (function ratio () BigRat :no-merge)
+            (set (ratio) (bigrat (bigint 10) (bigint 11)))
+            (Hold (bigint 10) (ratio) (vec-of (ratio)))
+            "#,
+        )
+        .unwrap();
+
+    let mut serialized = egraph.serialize(SerializeConfig::default()).egraph;
+    assert_eq!(
+        serialized,
+        egraph.serialize(SerializeConfig::default()).egraph
+    );
+
+    let hold = &serialized.nodes[&egraph_serialize::NodeId::from("function-0-Hold")];
+    let bigint = &serialized.nodes[&hold.children[0]];
+    assert_eq!(bigint.op, "from-string");
+    assert_eq!(bigint.children.len(), 1);
+    let integer = &serialized.nodes[&bigint.children[0]];
+    assert_eq!(integer.op, "\"10\"");
+    assert!(integer.children.is_empty());
+
+    let ratio_id = &hold.children[1];
+    let ratio = &serialized.nodes[ratio_id];
+    assert_eq!(ratio.op, "bigrat");
+    assert_eq!(ratio.children.len(), 2);
+    assert_eq!(
+        serialized.class_data[&ratio.eclass].typ.as_deref(),
+        Some("BigRat")
+    );
+    let ratio_value = egraph.class_id_to_value(&ratio.eclass);
+    assert_eq!(
+        egraph.from_node_id(ratio_id),
+        SerializedNode::Primitive(ratio_value)
+    );
+    for (child, op) in ratio.children.iter().zip(["\"10\"", "\"11\""]) {
+        let conversion = &serialized.nodes[child];
+        assert_eq!(conversion.op, "from-string");
+        assert_eq!(conversion.children.len(), 1);
+        let literal = &serialized.nodes[&conversion.children[0]];
+        assert_eq!(literal.op, op);
+        assert!(literal.children.is_empty());
+        assert_eq!(
+            egraph.from_node_id(child),
+            SerializedNode::Primitive(ratio_value)
+        );
+        assert_eq!(egraph.class_id_to_value(&literal.eclass), ratio_value);
+    }
+
+    let vector = &serialized.nodes[&hold.children[2]];
+    assert_eq!(vector.op, "vec-of");
+    assert_eq!(vector.children.as_slice(), std::slice::from_ref(ratio_id));
+
+    serialized.split_classes(|id, _| egraph.from_node_id(id).is_primitive());
+    assert!(
+        serialized
+            .nodes
+            .keys()
+            .any(|id| matches!(egraph.from_node_id(id), SerializedNode::Split(_)))
+    );
+    serialized.inline_leaves();
+}
+
+#[test]
+fn test_serialize_literal_primitives() {
+    let mut egraph = EGraph::default();
+    egraph
+        .parse_and_run_program(
+            None,
+            r#"
+            (datatype Terms (Hold i64 f64 f64 f64 f64 String bool Unit))
+            (Hold -13 1.0 NaN inf -inf "quote: \" slash: \\" true ())
+            "#,
+        )
+        .unwrap();
+
+    let serialized = egraph.serialize(SerializeConfig::default()).egraph;
+    let hold = &serialized.nodes[&egraph_serialize::NodeId::from("function-0-Hold")];
+    assert_eq!(hold.children.len(), 8);
+    let expected = [
+        "-13",
+        "1.0",
+        "NaN",
+        "inf",
+        "-inf",
+        r#""quote: \" slash: \\""#,
+        "true",
+        "()",
+    ];
+    for (id, op) in hold.children.iter().zip(expected) {
+        let node = &serialized.nodes[id];
+        assert_eq!(node.op, op);
+        assert!(node.children.is_empty());
+    }
+}
+
+#[test]
+fn test_serialize_external_sorts() {
+    use egglog::prelude::{BaseSort, add_base_sort};
+    use egglog::sort::{BaseValues, ColumnTy, Sort};
+    use egglog_ast::generic_ast::Literal;
+    use egglog_bridge::EGraph as Backend;
+    use egglog_core_relations::Boxed;
+    use std::any::{Any, TypeId};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct LegacySort;
+
+    impl Sort for LegacySort {
+        fn name(&self) -> &str {
+            "Legacy"
+        }
+
+        fn column_ty(&self, backend: &Backend) -> ColumnTy {
+            ColumnTy::Base(backend.base_values().get_ty::<Boxed<(i64,)>>())
+        }
+
+        fn register_type(&self, backend: &mut Backend) {
+            backend.base_values_mut().register_type::<Boxed<(i64,)>>();
+        }
+
+        fn as_arc_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+            self
+        }
+
+        fn value_type(&self) -> Option<TypeId> {
+            Some(TypeId::of::<Boxed<(i64,)>>())
+        }
+
+        fn register_primitives(self: Arc<Self>, egraph: &mut EGraph) {
+            add_primitive!(
+                egraph,
+                "legacy-value" = |n: i64| -> Boxed<(i64,)> { Boxed::new((n,)) }
+            );
+        }
+    }
+
+    #[derive(Debug)]
+    struct StructuredSort;
+
+    impl BaseSort for StructuredSort {
+        type Base = Boxed<[i64; 1]>;
+
+        fn name(&self) -> &str {
+            "Structured"
+        }
+
+        fn register_primitives(&self, egraph: &mut EGraph) {
+            add_primitive!(
+                egraph,
+                "structured-value" = |n: i64| -> Boxed<[i64; 1]> { Boxed::new([n]) }
+            );
+        }
+
+        fn reconstruct_termdag(
+            &self,
+            values: &BaseValues,
+            value: Value,
+            dag: &mut TermDag,
+        ) -> TermId {
+            let [n] = values.unwrap::<Self::Base>(value).into_inner();
+            let literal = dag.lit(Literal::Int(n));
+            let child = dag.app("nested".into(), vec![literal]);
+            dag.app("structured-term".into(), vec![child, child])
+        }
+    }
+
+    let mut egraph = EGraph::default();
+    egraph.add_sort(LegacySort, span!()).unwrap();
+    add_base_sort(&mut egraph, StructuredSort, span!()).unwrap();
+    egraph
+        .parse_and_run_program(
+            None,
+            "(datatype Terms (Hold Legacy Structured)) (Hold (legacy-value 4) (structured-value 5))",
+        )
+        .unwrap();
+    let serialized = egraph.serialize(SerializeConfig::default()).egraph;
+    let hold = &serialized.nodes[&egraph_serialize::NodeId::from("function-0-Hold")];
+    let legacy = &serialized.nodes[&hold.children[0]];
+    assert_eq!(legacy.op, "(4,)");
+    assert!(legacy.children.is_empty());
+
+    let structured = &serialized.nodes[&hold.children[1]];
+    assert_eq!(structured.op, "structured-term");
+    assert_eq!(structured.children.len(), 2);
+    assert_eq!(structured.children[0], structured.children[1]);
+    let shared = &serialized.nodes[&structured.children[0]];
+    assert_eq!(shared.op, "nested");
+    assert_eq!(shared.children.len(), 1);
+    assert_eq!(serialized.nodes[&shared.children[0]].op, "5");
+}
+
+#[test]
 fn test_serialize_617() {
     let program = "
         (sort Node)

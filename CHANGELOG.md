@@ -23,6 +23,8 @@
 
 - Escape quotes and backslashes in printed rule names and panic messages, and print command paths as string literals, so the generated syntax round-trips through the parser.
 
+- Serialize structured primitive values such as `BigInt` and `BigRat` as graphs using their existing term reconstruction.
+
 ## [3.0.0] - 2026-08-18
 
 ### Breaking changes
