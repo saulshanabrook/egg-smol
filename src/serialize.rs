@@ -1,5 +1,4 @@
 use crate::{util::HashMap, *};
-use core_relations::BaseValuePrinter;
 use ordered_float::NotNan;
 use std::collections::VecDeque;
 
@@ -80,6 +79,13 @@ pub enum SerializedNode {
     },
     /// A primitive value.
     Primitive(Value),
+    /// A subterm of a primitive value's reconstructed expression.
+    PrimitiveTerm {
+        /// The class of the stored primitive value.
+        value_class: egraph_serialize::ClassId,
+        /// The subterm's ID within that value's reconstructed term DAG.
+        term: TermId,
+    },
     /// A dummy node used to represent omitted nodes.
     Dummy(Value),
     /// A node that was split into multiple e-classes.
@@ -87,10 +93,10 @@ pub enum SerializedNode {
 }
 
 impl SerializedNode {
-    /// Returns true if the node is a primitive value.
+    /// Returns true if the node represents a primitive value or one of its subterms.
     pub fn is_primitive(&self) -> bool {
         match self {
-            SerializedNode::Primitive(_) => true,
+            SerializedNode::Primitive(_) | SerializedNode::PrimitiveTerm { .. } => true,
             SerializedNode::Split(node) => node.is_primitive(),
             _ => false,
         }
@@ -112,9 +118,11 @@ impl EGraph {
     /// - Functions: Function name + hash of input values
     /// - Args which are eq sorts: Choose one ID from the e-class, distribute roughly evenly.
     /// - Args and outputs values which are primitives: Sort name + hash of value
+    /// - Reconstructed primitive subterms: Primitive class ID + term ID within that value
     ///
     /// For e-classes IDs:
-    /// - tag and value of canonicalized value
+    /// - Stored values: Sort name and canonicalized value
+    /// - Reconstructed primitive subterms: Synthetic singleton classes
     ///
     /// This is to achieve the following properties:
     /// - Equivalent primitive values will show up once in the e-graph.
@@ -250,13 +258,15 @@ impl EGraph {
     }
 
     /// Gets the value for a serialized class ID.
+    ///
+    /// Panics for synthetic classes, such as those of reconstructed primitive subterms.
     pub fn class_id_to_value(&self, eclass_id: &egraph_serialize::ClassId) -> Value {
         let s = eclass_id.to_string();
         let (_tag, bits) = s.rsplit_once('-').unwrap();
         Value::new_const(bits.parse().unwrap())
     }
 
-    /// Gets the serialized node ID for the primitive, omitted, or function value.
+    /// Gets the ID for a serialized node.
     pub fn to_node_id(
         &self,
         sort: Option<&ArcSort>,
@@ -269,6 +279,9 @@ impl EGraph {
             }
             SerializedNode::Primitive(value) => {
                 format!("primitive-{}", self.value_to_class_id(sort.unwrap(), value)).into()
+            }
+            SerializedNode::PrimitiveTerm { value_class, term } => {
+                format!("term-{term}-{value_class}").into()
             }
             SerializedNode::Dummy(value) => {
                 format!("dummy-{}", self.value_to_class_id(sort.unwrap(), value)).into()
@@ -293,6 +306,13 @@ impl EGraph {
                 let class_id: egraph_serialize::ClassId = rest.into();
                 SerializedNode::Primitive(self.class_id_to_value(&class_id))
             }
+            "term" => {
+                let (term, value_class) = rest.split_once('-').unwrap();
+                SerializedNode::PrimitiveTerm {
+                    value_class: value_class.into(),
+                    term: term.parse().unwrap(),
+                }
+            }
             "dummy" => {
                 let class_id: egraph_serialize::ClassId = rest.into();
                 SerializedNode::Dummy(self.class_id_to_value(&class_id))
@@ -303,6 +323,58 @@ impl EGraph {
                 SerializedNode::Split(Box::new(self.from_node_id(&node_id)))
             }
             _ => std::panic::panic_any(format!("Unknown node ID: {tag}-{rest}")),
+        }
+    }
+
+    /// Emit the reconstructed term DAG with the stored value's identity at the root.
+    fn serialize_base_value(
+        &self,
+        serializer: &mut Serializer,
+        sort: &ArcSort,
+        value: Value,
+        class_id: &egraph_serialize::ClassId,
+        node_id: &egraph_serialize::NodeId,
+    ) {
+        let mut termdag = TermDag::default();
+        let root = self.reconstruct_base_value(sort, value, &mut termdag);
+        let mut pending = vec![(root, node_id.clone(), class_id.clone())];
+        while let Some((term, node_id, eclass)) = pending.pop() {
+            if serializer.result.nodes.contains_key(&node_id) {
+                continue;
+            }
+            let (op, children) = match termdag.get(term) {
+                Term::Lit(literal) => (literal.to_string(), vec![]),
+                Term::Var(name) => (name.clone(), vec![]),
+                Term::App(head, args) => {
+                    let children = args
+                        .iter()
+                        .map(|&arg| {
+                            let child_id = self.to_node_id(
+                                None,
+                                SerializedNode::PrimitiveTerm {
+                                    value_class: class_id.clone(),
+                                    term: arg,
+                                },
+                            );
+                            // Stored value classes end in a numeric value, so this ID cannot collide.
+                            let child_class = format!("{child_id}-class").into();
+                            pending.push((arg, child_id.clone(), child_class));
+                            child_id
+                        })
+                        .collect();
+                    (head.clone(), children)
+                }
+            };
+            serializer.result.nodes.insert(
+                node_id,
+                egraph_serialize::Node {
+                    op,
+                    eclass,
+                    cost: NotNan::new(1.0).unwrap(),
+                    children,
+                    subsumed: false,
+                },
+            );
         }
     }
 
@@ -341,10 +413,8 @@ impl EGraph {
             node_ids.front().unwrap().clone()
         } else {
             let node_id = self.to_node_id(Some(sort), SerializedNode::Primitive(value));
-            // Add node for value
-            {
+            if sort.is_container_sort() {
                 let container_values = self.backend.container_values();
-                // Children will be empty unless this is a container sort
                 let children: Vec<egraph_serialize::NodeId> = sort
                     .inner_values(container_values, value)
                     .into_iter()
@@ -352,32 +422,19 @@ impl EGraph {
                         self.serialize_value(serializer, &s, v, &self.value_to_class_id(&s, v))
                     })
                     .collect();
-                // If this is a container sort, use the name, otherwise use the value
-                let op = if sort.is_container_sort() {
-                    sort.serialized_name(container_values, value)
-                } else {
-                    let primitive_id = self
-                        .backend
-                        .base_values()
-                        .get_ty_by_id(sort.value_type().unwrap());
-                    let formatted_val = BaseValuePrinter {
-                        base: self.backend.base_values(),
-                        ty: primitive_id,
-                        val: value,
-                    };
-                    format!("{formatted_val:?}")
-                };
                 serializer.result.nodes.insert(
                     node_id.clone(),
                     egraph_serialize::Node {
-                        op,
+                        op: sort.serialized_name(container_values, value),
                         eclass: class_id.clone(),
                         cost: NotNan::new(1.0).unwrap(),
                         children,
                         subsumed: false,
                     },
                 );
-            };
+            } else if !serializer.result.nodes.contains_key(&node_id) {
+                self.serialize_base_value(serializer, sort, value, class_id, &node_id);
+            }
             node_id
         };
         #[allow(clippy::disallowed_types)]

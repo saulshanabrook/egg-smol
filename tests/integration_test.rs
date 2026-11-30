@@ -1538,6 +1538,119 @@ fn test_serialize_sort_name_with_dash() {
 }
 
 #[test]
+fn test_serialize_composite_base_values() {
+    let mut egraph = EGraph::default();
+    egraph
+        .parse_and_run_program(
+            None,
+            r#"
+            (function fraction () BigRat :no-merge)
+            (datatype Wrapped (Wrap BigRat BigInt String))
+            (let large (<< (bigint 1) 100))
+            (let ratio (bigrat large (bigint 3)))
+            (set (fraction) ratio)
+            (Wrap ratio large "a\\b\"c")
+            "#,
+        )
+        .unwrap();
+
+    let mut serialized = egraph.serialize(SerializeConfig::default()).egraph;
+    let wrap = &serialized[&egraph_serialize::NodeId::from("function-0-Wrap")];
+    let ratio_id = &wrap.children[0];
+    let ratio = &serialized[ratio_id];
+    assert_eq!(ratio.op, "bigrat");
+    assert_eq!(ratio.children.len(), 2);
+    let fraction = &serialized[&egraph_serialize::NodeId::from("function-0-fraction")];
+    assert_eq!(ratio.eclass, fraction.eclass);
+    assert_eq!(
+        serialized.class_data[&ratio.eclass].typ.as_deref(),
+        Some("BigRat")
+    );
+    assert_eq!(serialized.class_data[&ratio.eclass].extra["let"], "ratio");
+    let SerializedNode::Primitive(value) = egraph.from_node_id(ratio_id) else {
+        panic!("expected a stored primitive value");
+    };
+    assert_eq!(value, egraph.class_id_to_value(&ratio.eclass));
+
+    let large_literal = r#""1267650600228229401496703205376""#;
+    for (id, expected) in [
+        (&ratio.children[0], large_literal),
+        (&ratio.children[1], r#""3""#),
+        (&wrap.children[1], large_literal),
+    ] {
+        let integer = &serialized[id];
+        assert_eq!(integer.op, "from-string");
+        assert_eq!(integer.children.len(), 1);
+        let literal = &serialized[&integer.children[0]];
+        assert_eq!(literal.op, expected);
+        assert!(literal.children.is_empty());
+    }
+    assert_eq!(serialized[&wrap.children[2]].op, r#""a\\b\"c""#);
+
+    serialized.split_classes(|id, _| egraph.from_node_id(id).is_primitive());
+    #[cfg(feature = "serde")]
+    serialized.test_round_trip();
+}
+
+#[test]
+fn test_serialize_custom_base_value_shares_subterms() {
+    use egglog::ast::Literal;
+    use egglog::prelude::{BaseSort, add_base_sort};
+    use egglog::sort::BaseValues;
+
+    #[derive(Debug)]
+    struct Repeated;
+
+    impl BaseSort for Repeated {
+        type Base = u32;
+
+        fn name(&self) -> &str {
+            "Repeated"
+        }
+
+        fn register_primitives(&self, egraph: &mut EGraph) {
+            egglog::add_primitive!(egraph, "repeated" = |a: i64, _b: i64| -?> u32 {
+                u32::try_from(a).ok()
+            });
+        }
+
+        fn reconstruct_termdag(
+            &self,
+            values: &BaseValues,
+            value: Value,
+            termdag: &mut TermDag,
+        ) -> TermId {
+            let value = values.unwrap::<Self::Base>(value);
+            let literal = termdag.lit(Literal::Int(value.into()));
+            termdag.app("repeated".to_string(), vec![literal, literal])
+        }
+    }
+
+    let mut egraph = EGraph::default();
+    add_base_sort(&mut egraph, Repeated, span!()).unwrap();
+    egraph
+        .parse_and_run_program(
+            None,
+            "(datatype Wrapped (Wrap Repeated)) (Wrap (repeated 7 7))",
+        )
+        .unwrap();
+
+    let serialized = egraph.serialize(SerializeConfig::default()).egraph;
+    let wrap = &serialized[&egraph_serialize::NodeId::from("function-0-Wrap")];
+    let repeated = &serialized[&wrap.children[0]];
+    assert_eq!(repeated.op, "repeated");
+    assert_eq!(repeated.children.len(), 2);
+    assert_eq!(repeated.children[0], repeated.children[1]);
+    assert_eq!(serialized[&repeated.children[0]].op, "7");
+
+    let subterm = egraph.from_node_id(&repeated.children[0]);
+    assert!(
+        matches!(&subterm, SerializedNode::PrimitiveTerm { value_class, .. } if *value_class == repeated.eclass)
+    );
+    assert_eq!(egraph.to_node_id(None, subterm), repeated.children[0]);
+}
+
+#[test]
 fn test_serialize_617() {
     let program = "
         (sort Node)
