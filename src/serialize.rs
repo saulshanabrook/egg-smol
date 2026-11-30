@@ -249,9 +249,12 @@ impl EGraph {
         format!("{}-{}", sort.name(), value.rep()).into()
     }
 
-    /// Gets the value for a serialized class ID.
+    /// Gets the value for a serialized class ID. For a synthetic class in a
+    /// primitive's term DAG, returns the owning primitive's value.
     pub fn class_id_to_value(&self, eclass_id: &egraph_serialize::ClassId) -> Value {
-        let s = eclass_id.to_string();
+        let s = eclass_id.as_ref();
+        // Synthetic classes end in a nonnumeric suffix so they cannot collide with live classes.
+        let s = s.strip_suffix("-term").unwrap_or(s);
         let (_tag, bits) = s.rsplit_once('-').unwrap();
         Value::new_const(bits.parse().unwrap())
     }
@@ -277,9 +280,10 @@ impl EGraph {
         }
     }
 
-    /// Gets the serialized node for the node ID.
+    /// Gets the serialized node for the node ID. Synthetic nodes in a primitive's
+    /// term DAG decode as the owning `Primitive`, since they have no live value of their own.
     pub fn from_node_id(&self, node_id: &egraph_serialize::NodeId) -> SerializedNode {
-        let node_id = node_id.to_string();
+        let node_id = node_id.as_ref();
         let (tag, rest) = node_id.split_once('-').unwrap();
         match tag {
             "function" => {
@@ -289,8 +293,12 @@ impl EGraph {
                     offset: offset.parse().unwrap(),
                 }
             }
-            "primitive" => {
-                let class_id: egraph_serialize::ClassId = rest.into();
+            "primitive" | "term" => {
+                let class_id: egraph_serialize::ClassId = if tag == "term" {
+                    node_id.into()
+                } else {
+                    rest.into()
+                };
                 SerializedNode::Primitive(self.class_id_to_value(&class_id))
             }
             "dummy" => {
@@ -341,8 +349,8 @@ impl EGraph {
             node_ids.front().unwrap().clone()
         } else {
             let node_id = self.to_node_id(Some(sort), SerializedNode::Primitive(value));
-            // Add node for value
-            {
+            // Base nodes have no equality-sort children to rotate when revisited.
+            if sort.is_container_sort() || !serializer.result.nodes.contains_key(&node_id) {
                 let container_values = self.backend.container_values();
                 // Children will be empty unless this is a container sort
                 let children: Vec<egraph_serialize::NodeId> = sort
@@ -353,19 +361,38 @@ impl EGraph {
                     })
                     .collect();
                 // If this is a container sort, use the name, otherwise use the value
-                let op = if sort.is_container_sort() {
-                    sort.serialized_name(container_values, value)
+                let (op, children) = if sort.is_container_sort() {
+                    (sort.serialized_name(container_values, value), children)
                 } else {
-                    let primitive_id = self
-                        .backend
-                        .base_values()
-                        .get_ty_by_id(sort.value_type().unwrap());
-                    let formatted_val = BaseValuePrinter {
-                        base: self.backend.base_values(),
-                        ty: primitive_id,
-                        val: value,
+                    let base_values = self.backend.base_values();
+                    let mut termdag = TermDag::default();
+                    let application = if sort.supports_base_reconstruction() {
+                        let root = sort.reconstruct_termdag_base(base_values, value, &mut termdag);
+                        match termdag.get(root) {
+                            Term::App(head, args) => Some((head, args)),
+                            _ => None,
+                        }
+                    } else {
+                        None
                     };
-                    format!("{formatted_val:?}")
+                    if let Some((head, args)) = application {
+                        (
+                            head.clone(),
+                            serialize_primitive_terms(
+                                &mut serializer.result,
+                                class_id,
+                                &termdag,
+                                args,
+                            ),
+                        )
+                    } else {
+                        let formatted_val = BaseValuePrinter {
+                            base: base_values,
+                            ty: base_values.get_ty_by_id(sort.value_type().unwrap()),
+                            val: value,
+                        };
+                        (format!("{formatted_val:?}"), children)
+                    }
                 };
                 serializer.result.nodes.insert(
                     node_id.clone(),
@@ -396,6 +423,54 @@ impl EGraph {
         );
         node_id
     }
+}
+
+/// Export the reachable descendants of a reconstructed primitive term. They use
+/// synthetic classes because reconstruction does not carry their live sorts or values.
+fn serialize_primitive_terms(
+    result: &mut egraph_serialize::EGraph,
+    owner: &egraph_serialize::ClassId,
+    termdag: &TermDag,
+    roots: &[TermId],
+) -> Vec<egraph_serialize::NodeId> {
+    let mut pending = Vec::new();
+    let mut node_ids: HashMap<TermId, egraph_serialize::NodeId> = HashMap::default();
+    let mut child_ids = |terms: &[TermId], pending: &mut Vec<_>| {
+        terms
+            .iter()
+            .map(|&term| {
+                node_ids
+                    .entry(term)
+                    .or_insert_with(|| {
+                        let id =
+                            egraph_serialize::NodeId::from(format!("term-{term}-{owner}-term"));
+                        pending.push((term, id.clone()));
+                        id
+                    })
+                    .clone()
+            })
+            .collect()
+    };
+    let roots = child_ids(roots, &mut pending);
+    while let Some((term, id)) = pending.pop() {
+        let (op, children) = match termdag.get(term) {
+            Term::App(head, args) => (head.clone(), child_ids(args, &mut pending)),
+            Term::Lit(literal) => (literal.to_string(), vec![]),
+            Term::Var(name) => (name.clone(), vec![]),
+        };
+        let eclass = id.as_ref().into();
+        result.nodes.insert(
+            id,
+            egraph_serialize::Node {
+                op,
+                children,
+                eclass,
+                cost: NotNan::new(1.0).unwrap(),
+                subsumed: false,
+            },
+        );
+    }
+    roots
 }
 
 type NodeIDs = HashMap<egraph_serialize::ClassId, VecDeque<egraph_serialize::NodeId>>;

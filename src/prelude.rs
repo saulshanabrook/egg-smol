@@ -882,6 +882,10 @@ impl<T: BaseSort> Sort for BaseSortImpl<T> {
         self.0.register_primitives(eg)
     }
 
+    fn supports_base_reconstruction(&self) -> bool {
+        true
+    }
+
     /// Reconstruct a leaf base value in a TermDag
     fn reconstruct_termdag_base(
         &self,

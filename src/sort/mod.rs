@@ -137,6 +137,12 @@ pub trait Sort: Any + Send + Sync + Debug {
         todo!("reconstruct_termdag_container: {}", self.name());
     }
 
+    /// Whether serialization can use [`Sort::reconstruct_termdag_base`] for this sort.
+    /// Base sorts registered through [`prelude::BaseSort`] support this automatically.
+    fn supports_base_reconstruction(&self) -> bool {
+        false
+    }
+
     /// Reconstruct a leaf primitive value in a TermDag
     fn reconstruct_termdag_base(
         &self,
