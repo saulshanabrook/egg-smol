@@ -1600,6 +1600,237 @@ fn test_serialize_subsume_status() {
 }
 
 #[test]
+fn test_serialize_bigrat_and_bigint() {
+    use egglog::prelude::exprs;
+    let mut egraph = EGraph::default();
+    egraph
+        .parse_and_run_program(
+            None,
+            r#"
+            (datatype Expr
+                (Rat BigRat)
+                (Int BigInt))
+            (let r1 (bigrat (bigint 10) (bigint 11)))
+            (let r2 (bigrat (bigint 10) (bigint 13)))
+            (let z1 (bigint 42))
+            (Rat r1)
+            (Rat r2)
+            (Int z1)
+            "#,
+        )
+        .unwrap();
+
+    let (rat_sort, r1_val) = egraph.eval_expr(&exprs::var("r1")).unwrap();
+    let (_, r2_val) = egraph.eval_expr(&exprs::var("r2")).unwrap();
+    let (int_sort, z1_val) = egraph.eval_expr(&exprs::var("z1")).unwrap();
+
+    let serialize_output = egraph.serialize(SerializeConfig::default());
+    assert!(serialize_output.is_complete());
+    let serialized = &serialize_output.egraph;
+
+    // Verify BigRat 10/11 serializes as (bigrat (from-string "10") (from-string "11"))
+    let r1_node_id = egraph.to_node_id(Some(&rat_sort), SerializedNode::Primitive(r1_val));
+    let r1_node = &serialized.nodes[&r1_node_id];
+    assert_eq!(r1_node.op, "bigrat");
+    assert_eq!(r1_node.eclass, egraph.value_to_class_id(&rat_sort, r1_val));
+    assert_eq!(
+        serialized.class_data[&r1_node.eclass].typ.as_deref(),
+        Some("BigRat")
+    );
+    assert_eq!(r1_node.children.len(), 2);
+
+    let numer_node = &serialized.nodes[&r1_node.children[0]];
+    let denom_node = &serialized.nodes[&r1_node.children[1]];
+    assert_eq!(numer_node.op, "from-string");
+    assert_eq!(denom_node.op, "from-string");
+    assert_eq!(numer_node.children.len(), 1);
+    assert_eq!(denom_node.children.len(), 1);
+
+    let numer_lit = &serialized.nodes[&numer_node.children[0]];
+    let denom_lit = &serialized.nodes[&denom_node.children[0]];
+    assert_eq!(numer_lit.op, "\"10\"");
+    assert!(numer_lit.children.is_empty());
+    assert_eq!(
+        serialized.class_data[&numer_lit.eclass].typ.as_deref(),
+        Some("String")
+    );
+    assert_eq!(denom_lit.op, "\"11\"");
+    assert!(denom_lit.children.is_empty());
+
+    // Verify BigRat 10/13 shares the (from-string "10") sub-node with 10/11
+    let r2_node_id = egraph.to_node_id(Some(&rat_sort), SerializedNode::Primitive(r2_val));
+    let r2_node = &serialized.nodes[&r2_node_id];
+    assert_eq!(r2_node.op, "bigrat");
+    assert_eq!(r2_node.children[0], r1_node.children[0]);
+    let r2_denom = &serialized.nodes[&r2_node.children[1]];
+    assert_eq!(r2_denom.op, "from-string");
+    assert_eq!(serialized.nodes[&r2_denom.children[0]].op, "\"13\"");
+
+    // Verify BigInt 42 serializes as (from-string "42"), not raw "42"
+    let z1_node_id = egraph.to_node_id(Some(&int_sort), SerializedNode::Primitive(z1_val));
+    let z1_node = &serialized.nodes[&z1_node_id];
+    assert_eq!(z1_node.op, "from-string");
+    assert_eq!(
+        serialized.class_data[&z1_node.eclass].typ.as_deref(),
+        Some("BigInt")
+    );
+    assert_eq!(z1_node.children.len(), 1);
+    assert_eq!(serialized.nodes[&z1_node.children[0]].op, "\"42\"");
+
+    // Every node ID must round-trip via `from_node_id`, and split/inline/dot must succeed.
+    for node_id in serialized.nodes.keys() {
+        let parsed = egraph.from_node_id(node_id);
+        if matches!(parsed, SerializedNode::PrimitiveTerm(_)) {
+            assert!(parsed.is_primitive());
+            assert_eq!(egraph.to_node_id(None, parsed), *node_id);
+        }
+    }
+
+    let mut transformed = serialized.clone();
+    transformed.split_classes(|id, _| egraph.from_node_id(id).is_primitive());
+    transformed.saturate_inline_leaves();
+    let _ = transformed.to_dot();
+}
+
+#[test]
+fn test_serialize_f64_and_primitive_literals() {
+    use egglog::prelude::exprs;
+    let mut egraph = EGraph::default();
+    egraph
+        .parse_and_run_program(
+            None,
+            r#"
+            (datatype LitBox
+                (F f64)
+                (I i64)
+                (B bool)
+                (S String)
+                (U Unit))
+            (let f1 1.0)
+            (let f2 1.5)
+            (let i1 7)
+            (let b1 true)
+            (let s1 "a\"b\\c")
+            (let u1 ())
+            (F f1)
+            (F f2)
+            (I i1)
+            (B b1)
+            (S s1)
+            (U u1)
+            "#,
+        )
+        .unwrap();
+
+    let serialize_output = egraph.serialize(SerializeConfig::default());
+    assert!(serialize_output.is_complete());
+    let serialized = &serialize_output.egraph;
+
+    for (var, expected_op) in [
+        ("f1", "1.0"),
+        ("f2", "1.5"),
+        ("i1", "7"),
+        ("b1", "true"),
+        ("s1", r#""a\"b\\c""#),
+        ("u1", "()"),
+    ] {
+        let (sort, val) = egraph.eval_expr(&exprs::var(var)).unwrap();
+        let node_id = egraph.to_node_id(Some(&sort), SerializedNode::Primitive(val));
+        let node = &serialized.nodes[&node_id];
+        assert_eq!(node.op, expected_op, "mismatch for {var}");
+        assert!(node.children.is_empty());
+    }
+}
+
+#[test]
+fn test_serialize_custom_base_sort() {
+    use egglog::ast::Literal;
+    use egglog::prelude::{BaseSort, add_base_sort, exprs};
+    use egglog::sort::{BaseValues, Boxed};
+    use egglog::{TermDag, TermId, Value};
+
+    #[derive(Debug)]
+    struct ComplexIntSort;
+
+    impl BaseSort for ComplexIntSort {
+        type Base = Boxed<(i64, i64)>;
+
+        fn name(&self) -> &str {
+            "ComplexInt"
+        }
+
+        fn register_primitives(&self, eg: &mut EGraph) {
+            add_primitive!(
+                eg,
+                "complex" = |re: i64, im: i64| -> Boxed<(i64, i64)> { Boxed::new((re, im)) }
+            );
+        }
+
+        fn reconstruct_termdag(
+            &self,
+            base_values: &BaseValues,
+            value: Value,
+            termdag: &mut TermDag,
+        ) -> TermId {
+            let Boxed((re, im)) = base_values.unwrap::<Boxed<(i64, i64)>>(value);
+            let re_term = termdag.lit(Literal::Int(re));
+            let im_term = termdag.lit(Literal::Int(im));
+            termdag.app("complex".to_owned(), vec![re_term, im_term])
+        }
+    }
+
+    let mut egraph = EGraph::default();
+    add_base_sort(&mut egraph, ComplexIntSort, span!()).unwrap();
+    egraph
+        .parse_and_run_program(
+            None,
+            r#"
+            (datatype term (Wrap ComplexInt))
+            (let c (complex 3 4))
+            (Wrap c)
+            "#,
+        )
+        .unwrap();
+
+    let (sort, val) = egraph.eval_expr(&exprs::var("c")).unwrap();
+    let serialize_output = egraph.serialize(SerializeConfig::default());
+    assert!(serialize_output.is_complete());
+    let serialized = &serialize_output.egraph;
+
+    let c_node_id = egraph.to_node_id(Some(&sort), SerializedNode::Primitive(val));
+    let c_node = &serialized.nodes[&c_node_id];
+    assert_eq!(c_node.op, "complex");
+    assert_eq!(
+        serialized.class_data[&c_node.eclass].typ.as_deref(),
+        Some("ComplexInt")
+    );
+    assert_eq!(c_node.children.len(), 2);
+    assert_eq!(serialized.nodes[&c_node.children[0]].op, "3");
+    assert_eq!(
+        serialized.class_data[&serialized.nodes[&c_node.children[0]].eclass]
+            .typ
+            .as_deref(),
+        Some("i64")
+    );
+    assert_eq!(serialized.nodes[&c_node.children[1]].op, "4");
+
+    // Ensure the user sort named `term` did not collide with `PrimitiveTerm` classes.
+    let (term_sort, term_val) = egraph
+        .eval_expr(&exprs::call("Wrap", vec![exprs::var("c")]))
+        .unwrap();
+    let term_class_id = egraph.value_to_class_id(&term_sort, term_val);
+    assert_eq!(
+        serialized.class_data[&term_class_id].typ.as_deref(),
+        Some("term")
+    );
+
+    let mut transformed = serialized.clone();
+    transformed.split_classes(|id, _| egraph.from_node_id(id).is_primitive());
+    transformed.saturate_inline_leaves();
+    let _ = transformed.to_dot();
+}
+
+#[test]
 fn test_shadowing_query() {
     let s = "(function f () i64 :no-merge) (set (f) 2) (check (= (f) f) (= f 2))";
     let e = EGraph::default()
