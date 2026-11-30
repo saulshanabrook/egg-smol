@@ -23,6 +23,8 @@
 
 - Escape quotes and backslashes in printed rule names and panic messages, and print command paths as string literals, so the generated syntax round-trips through the parser.
 
+- **Breaking:** serialized e-graphs show base-sort values as their egglog term (the one extraction prints) instead of their Rust `Debug` output, e.g. a `BigRat` is a `bigrat` node over `from-string` nodes rather than `Ratio { numer: 10, denom: 11 }` (#731). This applies to every `BaseSort`, including user-defined ones. Literal leaves share the e-class of the equal primitive; other sub-terms are the new `SerializedNode::Subterm` variant.
+
 ## [3.0.0] - 2026-08-18
 
 ### Breaking changes

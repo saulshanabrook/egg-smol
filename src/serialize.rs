@@ -1,5 +1,4 @@
 use crate::{util::HashMap, *};
-use core_relations::BaseValuePrinter;
 use ordered_float::NotNan;
 use std::collections::VecDeque;
 
@@ -80,6 +79,9 @@ pub enum SerializedNode {
     },
     /// A primitive value.
     Primitive(Value),
+    /// A non-literal sub-term of a primitive value's term, such as
+    /// `(from-string "10")` inside a `BigRat`, identified by its printed form.
+    Subterm(String),
     /// A dummy node used to represent omitted nodes.
     Dummy(Value),
     /// A node that was split into multiple e-classes.
@@ -87,10 +89,10 @@ pub enum SerializedNode {
 }
 
 impl SerializedNode {
-    /// Returns true if the node is a primitive value.
+    /// Returns true if the node is a primitive value or part of its term.
     pub fn is_primitive(&self) -> bool {
         match self {
-            SerializedNode::Primitive(_) => true,
+            SerializedNode::Primitive(_) | SerializedNode::Subterm(_) => true,
             SerializedNode::Split(node) => node.is_primitive(),
             _ => false,
         }
@@ -102,8 +104,12 @@ impl EGraph {
     ///
     /// There are multiple different semantically valid ways to do this. This is how this implementation does it:
     ///
+    /// Primitive values are serialized as their term from [`EGraph::reconstruct_base_value`]:
+    /// e.g. a `BigRat` becomes a `bigrat` node whose children are `from-string` nodes.
+    /// Container values have their elements as children.
+    ///
     /// For node costs:
-    /// - Primitives: 1.0
+    /// - Primitives (and the nodes of their terms): 1.0
     /// - Function without costs: 1.0
     /// - Function with costs: the cost
     /// - Omitted nodes: infinite
@@ -112,9 +118,12 @@ impl EGraph {
     /// - Functions: Function name + hash of input values
     /// - Args which are eq sorts: Choose one ID from the e-class, distribute roughly evenly.
     /// - Args and outputs values which are primitives: Sort name + hash of value
+    /// - Literals inside a primitive's term: the same as a primitive of the literal's sort
+    /// - Other sub-terms of a primitive's term: the printed sub-term
     ///
     /// For e-classes IDs:
     /// - tag and value of canonicalized value
+    /// - for non-literal sub-terms of a primitive's term, the node ID
     ///
     /// This is to achieve the following properties:
     /// - Equivalent primitive values will show up once in the e-graph.
@@ -273,6 +282,7 @@ impl EGraph {
             SerializedNode::Dummy(value) => {
                 format!("dummy-{}", self.value_to_class_id(sort.unwrap(), value)).into()
             }
+            SerializedNode::Subterm(term) => format!("subterm-{term}").into(),
             SerializedNode::Split(node) => format!("split-{}", self.to_node_id(sort, *node)).into(),
         }
     }
@@ -297,6 +307,7 @@ impl EGraph {
                 let class_id: egraph_serialize::ClassId = rest.into();
                 SerializedNode::Dummy(self.class_id_to_value(&class_id))
             }
+            "subterm" => SerializedNode::Subterm(rest.into()),
             "split" => {
                 let (_offset, rest) = rest.split_once('-').unwrap();
                 let node_id: egraph_serialize::NodeId = rest.into();
@@ -341,43 +352,32 @@ impl EGraph {
             node_ids.front().unwrap().clone()
         } else {
             let node_id = self.to_node_id(Some(sort), SerializedNode::Primitive(value));
-            // Add node for value
-            {
-                let container_values = self.backend.container_values();
-                // Children will be empty unless this is a container sort
-                let children: Vec<egraph_serialize::NodeId> = sort
+            let container_values = self.backend.container_values();
+            let (op, children) = if sort.is_container_sort() {
+                let children = sort
                     .inner_values(container_values, value)
                     .into_iter()
                     .map(|(s, v)| {
                         self.serialize_value(serializer, &s, v, &self.value_to_class_id(&s, v))
                     })
                     .collect();
-                // If this is a container sort, use the name, otherwise use the value
-                let op = if sort.is_container_sort() {
-                    sort.serialized_name(container_values, value)
-                } else {
-                    let primitive_id = self
-                        .backend
-                        .base_values()
-                        .get_ty_by_id(sort.value_type().unwrap());
-                    let formatted_val = BaseValuePrinter {
-                        base: self.backend.base_values(),
-                        ty: primitive_id,
-                        val: value,
-                    };
-                    format!("{formatted_val:?}")
-                };
-                serializer.result.nodes.insert(
-                    node_id.clone(),
-                    egraph_serialize::Node {
-                        op,
-                        eclass: class_id.clone(),
-                        cost: NotNan::new(1.0).unwrap(),
-                        children,
-                        subsumed: false,
-                    },
-                );
+                (sort.serialized_name(container_values, value), children)
+            } else {
+                let mut termdag = TermDag::default();
+                let term =
+                    sort.reconstruct_termdag_base(self.backend.base_values(), value, &mut termdag);
+                self.serialize_term_node(serializer, &termdag, term)
             };
+            serializer.result.nodes.insert(
+                node_id.clone(),
+                egraph_serialize::Node {
+                    op,
+                    eclass: class_id.clone(),
+                    cost: NotNan::new(1.0).unwrap(),
+                    children,
+                    subsumed: false,
+                },
+            );
             node_id
         };
         #[allow(clippy::disallowed_types)]
@@ -394,6 +394,57 @@ impl EGraph {
                 extra,
             },
         );
+        node_id
+    }
+
+    /// Returns the op and child node IDs for a node of a primitive value's term.
+    fn serialize_term_node(
+        &self,
+        serializer: &mut Serializer,
+        termdag: &TermDag,
+        term: TermId,
+    ) -> (String, Vec<egraph_serialize::NodeId>) {
+        match termdag.get(term) {
+            Term::Lit(lit) => (lit.to_string(), vec![]),
+            Term::Var(var) => (var.clone(), vec![]),
+            Term::App(head, args) => {
+                let children = args
+                    .iter()
+                    .map(|&arg| self.serialize_subterm(serializer, termdag, arg))
+                    .collect();
+                (head.clone(), children)
+            }
+        }
+    }
+
+    /// Serializes a sub-term of a primitive value's term and returns its node ID.
+    /// Literals become ordinary primitive nodes; other sub-terms get their own e-class.
+    fn serialize_subterm(
+        &self,
+        serializer: &mut Serializer,
+        termdag: &TermDag,
+        term: TermId,
+    ) -> egraph_serialize::NodeId {
+        if let Term::Lit(lit) = termdag.get(term) {
+            let sort = sort::literal_sort(lit);
+            let value = crate::literal_to_value(&self.backend, lit);
+            let class_id = self.value_to_class_id(&sort, value);
+            return self.serialize_value(serializer, &sort, value, &class_id);
+        }
+        let node_id = self.to_node_id(None, SerializedNode::Subterm(termdag.to_string(term)));
+        if !serializer.result.nodes.contains_key(&node_id) {
+            let (op, children) = self.serialize_term_node(serializer, termdag, term);
+            serializer.result.nodes.insert(
+                node_id.clone(),
+                egraph_serialize::Node {
+                    op,
+                    eclass: node_id.to_string().into(),
+                    cost: NotNan::new(1.0).unwrap(),
+                    children,
+                    subsumed: false,
+                },
+            );
+        }
         node_id
     }
 }

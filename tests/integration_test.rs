@@ -2067,3 +2067,173 @@ fn clear_function_unknown_function_errors() {
         other => panic!("expected UnboundFunction, got {other:?}"),
     }
 }
+
+/// Collects each serialized node's op with its children inlined, e.g.
+/// `bigrat(from-string("1"), from-string("2"))`.
+fn serialized_term(
+    serialized: &egraph_serialize::EGraph,
+    node_id: &egraph_serialize::NodeId,
+) -> String {
+    let node = &serialized.nodes[node_id];
+    if node.children.is_empty() {
+        return node.op.clone();
+    }
+    let children: Vec<_> = node
+        .children
+        .iter()
+        .map(|child| serialized_term(serialized, child))
+        .collect();
+    format!("{}({})", node.op, children.join(", "))
+}
+
+#[test]
+fn test_serialize_primitives_as_terms() {
+    let mut egraph = EGraph::default();
+    egraph
+        .parse_and_run_program(
+            None,
+            r#"
+            (datatype E (Q BigRat) (Z BigInt) (S String) (I i64) (F f64))
+            (Q (bigrat (bigint 10) (bigint 11)))
+            (Q (bigrat (bigint 3) (bigint 11)))
+            (Z (bigint 10))
+            (S "10")
+            (I -3)
+            (F 1.5)
+            "#,
+        )
+        .unwrap();
+    let serialized = egraph.serialize(SerializeConfig::default()).egraph;
+
+    let mut term_of = |expr: &str| {
+        let expr = egraph.parser.get_expr_from_string(None, expr).unwrap();
+        let (sort, value) = egraph.eval_expr(&expr).unwrap();
+        let node_id = egraph.to_node_id(Some(&sort), SerializedNode::Primitive(value));
+        assert_eq!(
+            serialized.nodes[&node_id].eclass,
+            egraph.value_to_class_id(&sort, value)
+        );
+        serialized_term(&serialized, &node_id)
+    };
+    assert_eq!(
+        term_of("(bigrat (bigint 10) (bigint 11))"),
+        r#"bigrat(from-string("10"), from-string("11"))"#
+    );
+    assert_eq!(term_of("(bigint 10)"), r#"from-string("10")"#);
+    assert_eq!(term_of("\"10\""), r#""10""#);
+    assert_eq!(term_of("-3"), "-3");
+    assert_eq!(term_of("1.5"), "1.5");
+
+    // Identical sub-terms are shared between primitive values.
+    let from_string_11 =
+        egraph.to_node_id(None, SerializedNode::Subterm("(from-string \"11\")".into()));
+    let parents = serialized
+        .nodes
+        .values()
+        .filter(|node| node.children.contains(&from_string_11))
+        .count();
+    assert_eq!(parents, 2);
+
+    // Every node ID can be parsed back, and the primitive parts can be split and inlined.
+    let mut serialized = serialized;
+    for node_id in serialized.nodes.keys() {
+        let node = egraph.from_node_id(node_id);
+        assert_eq!(
+            node.is_primitive(),
+            !node_id.to_string().starts_with("function-")
+        );
+    }
+    serialized.split_classes(|id, _| egraph.from_node_id(id).is_primitive());
+    serialized.saturate_inline_leaves();
+    let mut ops: Vec<_> = serialized
+        .nodes
+        .values()
+        .map(|node| node.op.clone())
+        .collect();
+    ops.sort();
+    assert_eq!(
+        ops,
+        [
+            "F(1.5)",
+            "I(-3)",
+            r#"Q(bigrat(from-string("10"), from-string("11")))"#,
+            r#"Q(bigrat(from-string("3"), from-string("11")))"#,
+            r#"S("10")"#,
+            r#"Z(from-string("10"))"#,
+        ]
+    );
+}
+
+/// A user-defined base sort whose `Debug` output is not egglog syntax, like
+/// `Ratio { numer: 1, denom: 2 }`, is serialized through its term as well.
+#[test]
+fn test_serialize_user_base_sort_as_term() {
+    use egglog::ast::Literal;
+    use egglog::prelude::{BaseSort, add_base_sort};
+    use egglog::sort::BaseValues;
+
+    type R = egglog::sort::Boxed<num::rational::Rational64>;
+
+    #[derive(Debug)]
+    struct RationalSort;
+
+    impl BaseSort for RationalSort {
+        type Base = R;
+
+        fn name(&self) -> &str {
+            "Rational"
+        }
+
+        fn register_primitives(&self, eg: &mut EGraph) {
+            add_primitive!(
+                eg,
+                "rational" = |a: i64, b: i64| -> R { R::new(num::rational::Rational64::new(a, b)) }
+            );
+        }
+
+        fn reconstruct_termdag(
+            &self,
+            base_values: &BaseValues,
+            value: Value,
+            termdag: &mut TermDag,
+        ) -> TermId {
+            let rat = base_values.unwrap::<R>(value);
+            let numer = termdag.lit(Literal::Int(*rat.numer()));
+            let denom = termdag.lit(Literal::Int(*rat.denom()));
+            termdag.app("rational".into(), vec![numer, denom])
+        }
+    }
+
+    let mut egraph = EGraph::default();
+    add_base_sort(&mut egraph, RationalSort, span!()).unwrap();
+    egraph
+        .parse_and_run_program(
+            None,
+            "(datatype E (R Rational) (I i64)) (R (rational 2 4)) (I 2)",
+        )
+        .unwrap();
+    let mut serialized = egraph.serialize(SerializeConfig::default()).egraph;
+
+    // The literal `2` inside `(rational 1 2)` is the same node as the `i64` argument of `I`.
+    let two = egraph.parser.get_expr_from_string(None, "2").unwrap();
+    let (i64_sort, two) = egraph.eval_expr(&two).unwrap();
+    let two = egraph.to_node_id(Some(&i64_sort), SerializedNode::Primitive(two));
+    let parents: Vec<_> = serialized
+        .nodes
+        .values()
+        .filter(|node| node.children.contains(&two))
+        .map(|node| node.op.as_str())
+        .collect();
+    assert_eq!(parents.len(), 2);
+    assert!(parents.contains(&"rational") && parents.contains(&"I"));
+
+    serialized.split_classes(|id, _| egraph.from_node_id(id).is_primitive());
+    serialized.saturate_inline_leaves();
+    let mut ops: Vec<_> = serialized
+        .nodes
+        .values()
+        .map(|node| node.op.clone())
+        .collect();
+    ops.sort();
+    assert_eq!(ops, ["I(2)", "R(rational(1, 2))"]);
+}
